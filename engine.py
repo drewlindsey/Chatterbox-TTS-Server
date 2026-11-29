@@ -257,6 +257,10 @@ def _get_model_class(selector: str) -> tuple:
     return ChatterboxTTS, "original"
 
 
+def health() -> Tuple[bool, str]:
+    return True, "ok"
+
+
 def get_model_info() -> dict:
     """
     Returns information about the currently loaded model.

@@ -203,10 +203,10 @@ app.add_middleware(
 )
 
 # --- API keys (this fork) ---
-# With TTS_API_KEYS_FILE set, every request but GET /api/model-info (the healthcheck, and the
-# load state a GPU broker reads) needs `Authorization: Bearer <key>`. The file is llama-server's
-# format: one key per line, `#` lines are comments. It's read once at startup, so revoking a key
-# needs a restart. Unset, the server checks nothing, as upstream does.
+# With TTS_API_KEYS_FILE set, every request but GET /api/model-info (the load state a GPU broker
+# reads) and GET /api/health (the healthcheck) needs `Authorization: Bearer <key>`. The file is
+# llama-server's format: one key per line, `#` lines are comments. It's read once at startup, so
+# revoking a key needs a restart. Unset, the server checks nothing, as upstream does.
 _api_keys_file = os.environ.get("TTS_API_KEYS_FILE", "").strip()
 if _api_keys_file:
     with open(_api_keys_file, encoding="utf-8") as _f:
@@ -218,12 +218,12 @@ if _api_keys_file:
     if not _API_KEYS:
         raise RuntimeError(f"TTS_API_KEYS_FILE ({_api_keys_file}) holds no keys")
     logger.info(
-        f"API keys: {len(_API_KEYS)} loaded. Every route but GET /api/model-info needs one."
+        f"API keys: {len(_API_KEYS)} loaded. Every route but GET /api/model-info and /api/health needs one."
     )
 
     @app.middleware("http")
     async def require_api_key(request: Request, call_next):
-        if request.method == "GET" and request.url.path == "/api/model-info":
+        if request.method == "GET" and request.url.path in ("/api/model-info", "/api/health"):
             return await call_next(request)
         auth = request.headers.get("authorization", "")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
@@ -481,6 +481,13 @@ async def get_model_info_endpoint():
         raise HTTPException(
             status_code=500, detail="Failed to retrieve model information"
         )
+
+
+# An unloaded model is a normal state here, not a failure.
+@app.get("/api/health", tags=["Model Information"])
+async def health_endpoint():
+    ok, detail = engine.health()
+    return JSONResponse(status_code=200 if ok else 503, content={"ok": ok, "detail": detail})
 
 
 # --- API Endpoint for Initial UI Data ---
