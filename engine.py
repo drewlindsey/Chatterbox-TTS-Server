@@ -116,6 +116,7 @@ def _env_on(name: str, default: str) -> bool:
 T3_GRAPH: bool = _env_on("TTS_T3_GRAPH", "off")
 SLIM: bool = _env_on("TTS_SLIM", "off")
 BF16_AUTOCAST: bool = _env_on("TTS_BF16_AUTOCAST", "on")
+WATERMARK: bool = _env_on("TTS_WATERMARK", "on")
 # Whether synthesize wraps generate in bf16 autocast; load_model settles it for the loaded model.
 _use_autocast: bool = BF16_ENABLED
 
@@ -421,6 +422,30 @@ def _apply_turbo_fast_path(model, model_type: str, device: str) -> None:
         )
 
 
+def _configure_watermarker(model) -> None:
+    wm = getattr(model, "watermarker", None)
+    if wm is None or getattr(wm.apply_watermark, "_configured", False):
+        return
+    apply = wm.apply_watermark
+
+    if WATERMARK:
+        # generate() runs outside inference mode, so each call records an autograd graph through
+        # the watermarker's parameters, and the process's RSS grows by about 3 MiB per synthesis.
+        def apply_watermark(*args, **kwargs):
+            with torch.inference_mode():
+                return apply(*args, **kwargs)
+
+        logger.info("Watermarker runs under torch.inference_mode.")
+    else:
+        def apply_watermark(signal, sample_rate=None, **_):
+            return signal
+
+        logger.info("TTS_WATERMARK=off: clips are not watermarked.")
+
+    apply_watermark._configured = True
+    wm.apply_watermark = apply_watermark
+
+
 def load_model() -> bool:
     """
     Loads the TTS model.
@@ -560,6 +585,7 @@ def load_model() -> bool:
 
         MODEL_LOADED = True
         if chatterbox_model:
+            _configure_watermarker(chatterbox_model)
             logger.info(
                 f"TTS Model loaded successfully on {model_device}. Engine sample rate: {chatterbox_model.sr} Hz."
             )
