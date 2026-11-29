@@ -7,8 +7,11 @@
 # context is destroyed, and a context lives as long as its process.
 #
 # It offers the part of engine.py the server uses (load_model, reload_model, unload_model,
-# synthesize, get_model_info, MODEL_LOADED), so server.py picks one or the other at import.
+# synthesize, get_model_info, health, MODEL_LOADED), so server.py picks one or the other at import.
 # Turned on with TTS_WORKER_PROCESS=1.
+#
+# A worker that dies while the model is loaded is started again on the next synthesis. The
+# request it died during fails.
 
 import logging
 import multiprocessing as mp
@@ -26,6 +29,7 @@ _process: Optional[mp.process.BaseProcess] = None
 _conn = None
 _info: Optional[dict] = None
 _lock = threading.Lock()  # One request on the pipe at a time; /tts runs in a thread pool.
+_respawn_failed: bool = False
 
 
 def _worker_main(conn) -> None:
@@ -49,29 +53,44 @@ def _worker_main(conn) -> None:
             conn.send((wav.detach().cpu().numpy() if wav is not None else None, sr))
 
 
-def load_model() -> bool:
+def _start_locked() -> bool:
     global _process, _conn, _info, MODEL_LOADED
+    parent_conn, child_conn = _ctx.Pipe()
+    process = _ctx.Process(target=_worker_main, args=(child_conn,), name="tts-engine", daemon=True)
+    process.start()
+    child_conn.close()
+    try:
+        _, ok, info = parent_conn.recv()
+    except EOFError:
+        ok, info = False, None
+    if not ok:
+        logger.error("The TTS worker process failed to load the model.")
+        process.join(timeout=10)
+        if process.is_alive():
+            process.kill()
+        return False
+    _process, _conn, _info, MODEL_LOADED = process, parent_conn, info, True
+    logger.info(f"TTS model loaded in worker process {process.pid}.")
+    return True
+
+
+def _respawn_locked() -> bool:
+    global _respawn_failed
+    _stop_locked()
+    logger.info("Starting a new TTS worker process.")
+    _respawn_failed = not _start_locked()
+    return not _respawn_failed
+
+
+def load_model() -> bool:
+    global _respawn_failed
     with _lock:
         if MODEL_LOADED and _process is not None and _process.is_alive():
             logger.info("TTS model is already loaded (worker process).")
             return True
-        parent_conn, child_conn = _ctx.Pipe()
-        process = _ctx.Process(target=_worker_main, args=(child_conn,), name="tts-engine", daemon=True)
-        process.start()
-        child_conn.close()
-        try:
-            _, ok, info = parent_conn.recv()
-        except EOFError:
-            ok, info = False, None
-        if not ok:
-            logger.error("The TTS worker process failed to load the model.")
-            process.join(timeout=10)
-            if process.is_alive():
-                process.kill()
-            return False
-        _process, _conn, _info, MODEL_LOADED = process, parent_conn, info, True
-        logger.info(f"TTS model loaded in worker process {process.pid}.")
-        return True
+        _stop_locked()
+        _respawn_failed = False
+        return _start_locked()
 
 
 def _stop_locked() -> None:
@@ -93,7 +112,9 @@ def _stop_locked() -> None:
 
 
 def unload_model() -> bool:
+    global _respawn_failed
     with _lock:
+        _respawn_failed = False
         _stop_locked()
     return True
 
@@ -108,14 +129,31 @@ def synthesize(**kwargs) -> Tuple[Optional[torch.Tensor], Optional[int]]:
         if not MODEL_LOADED or _conn is None:
             logger.error("TTS model is not loaded. Cannot synthesize audio.")
             return None, None
+        if not _process.is_alive():
+            logger.error(f"The TTS worker process died while idle (exit code {_process.exitcode}).")
+            if not _respawn_locked():
+                return None, None
         try:
             _conn.send(("synthesize", kwargs))
             wav, sr = _conn.recv()
         except (EOFError, BrokenPipeError, OSError):
-            logger.error("The TTS worker process died during synthesis.", exc_info=True)
-            _stop_locked()
+            _process.join(timeout=5)  # Reap it, so exitcode is set.
+            logger.error(
+                f"The TTS worker process died during synthesis (exit code {_process.exitcode}).",
+                exc_info=True,
+            )
+            _respawn_locked()
             return None, None
     return (torch.from_numpy(wav) if wav is not None else None), sr
+
+
+def health() -> Tuple[bool, str]:
+    process = _process
+    if _respawn_failed:
+        return False, "the worker process died and a new one failed to load the model"
+    if MODEL_LOADED and (process is None or not process.is_alive()):
+        return False, "the worker process died; the next synthesis starts a new one"
+    return True, "ok"
 
 
 def get_model_info() -> dict:
