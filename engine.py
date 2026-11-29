@@ -5,6 +5,7 @@ import gc
 import logging
 import os
 import random
+import time
 import numpy as np
 import torch
 from typing import Optional, Tuple
@@ -256,6 +257,83 @@ def _get_model_class(selector: str) -> tuple:
     return ChatterboxTTS, "original"
 
 
+_synthesis_count: int = 0
+_synthesis_failures: int = 0
+
+
+def _rss_bytes() -> Optional[int]:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def runtime_stats() -> dict:
+    stats = {
+        "pid": os.getpid(),
+        "rss_bytes": _rss_bytes(),
+        "syntheses": _synthesis_count,
+        "synthesis_failures": _synthesis_failures,
+        "voice_cache_entries": len(_conds_cache),
+        "cuda_allocated_bytes": None,
+        "cuda_reserved_bytes": None,
+        "cuda_max_allocated_bytes": None,
+    }
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        stats["cuda_allocated_bytes"] = torch.cuda.memory_allocated()
+        stats["cuda_reserved_bytes"] = torch.cuda.memory_reserved()
+        stats["cuda_max_allocated_bytes"] = torch.cuda.max_memory_allocated()
+    return stats
+
+
+def _mib(n: Optional[int]) -> str:
+    return "n/a" if n is None else f"{n / 2**20:.0f}"
+
+
+def synthesize(
+    text: str,
+    audio_prompt_path: Optional[str] = None,
+    temperature: float = 0.8,
+    exaggeration: float = 0.5,
+    cfg_weight: float = 0.5,
+    seed: int = 0,
+    language: str = "en",
+) -> Tuple[Optional[torch.Tensor], Optional[int]]:
+    global _synthesis_count, _synthesis_failures
+    start = time.perf_counter()
+    wav, sr = _synthesize(
+        text=text,
+        audio_prompt_path=audio_prompt_path,
+        temperature=temperature,
+        exaggeration=exaggeration,
+        cfg_weight=cfg_weight,
+        seed=seed,
+        language=language,
+    )
+    elapsed = time.perf_counter() - start
+    _synthesis_count += 1
+    if wav is None or not sr:
+        _synthesis_failures += 1
+        audio_s = 0.0
+    else:
+        audio_s = wav.shape[-1] / sr
+    stats = runtime_stats()
+    voice = Path(audio_prompt_path).name if audio_prompt_path else "default"
+    logger.info(
+        f"synthesis: voice={voice} chars={len(text)} audio_s={audio_s:.2f} "
+        f"wall_s={elapsed:.2f} rtf={(elapsed / audio_s) if audio_s else 0:.3f} "
+        f"ok={wav is not None} n={_synthesis_count} rss_mib={_mib(stats['rss_bytes'])} "
+        f"cuda_alloc_mib={_mib(stats['cuda_allocated_bytes'])} "
+        f"cuda_reserved_mib={_mib(stats['cuda_reserved_bytes'])} "
+        f"voice_cache={stats['voice_cache_entries']}"
+    )
+    return wav, sr
+
+
 def get_model_info() -> dict:
     """
     Returns information about the currently loaded model.
@@ -280,6 +358,7 @@ def get_model_info() -> dict:
         "supported_languages": (
             SUPPORTED_LANGUAGES if loaded_model_type == "multilingual" else {"en": "English"}
         ),
+        "runtime": runtime_stats(),
     }
 
 
@@ -502,7 +581,7 @@ def load_model() -> bool:
         return False
 
 
-def synthesize(
+def _synthesize(
     text: str,
     audio_prompt_path: Optional[str] = None,
     temperature: float = 0.8,

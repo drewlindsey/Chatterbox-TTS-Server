@@ -13,6 +13,7 @@
 import logging
 import multiprocessing as mp
 import threading
+import time
 from typing import Optional, Tuple
 
 import torch
@@ -26,6 +27,10 @@ _process: Optional[mp.process.BaseProcess] = None
 _conn = None
 _info: Optional[dict] = None
 _lock = threading.Lock()  # One request on the pipe at a time; /tts runs in a thread pool.
+
+_worker_stats: Optional[dict] = None
+_worker_started_at: Optional[float] = None
+_worker_deaths: int = 0
 
 
 def _worker_main(conn) -> None:
@@ -46,11 +51,11 @@ def _worker_main(conn) -> None:
             return
         if op == "synthesize":
             wav, sr = engine.synthesize(**kwargs)
-            conn.send((wav.detach().cpu().numpy() if wav is not None else None, sr))
+            conn.send((wav.detach().cpu().numpy() if wav is not None else None, sr, engine.runtime_stats()))
 
 
 def load_model() -> bool:
-    global _process, _conn, _info, MODEL_LOADED
+    global _process, _conn, _info, MODEL_LOADED, _worker_stats, _worker_started_at
     with _lock:
         if MODEL_LOADED and _process is not None and _process.is_alive():
             logger.info("TTS model is already loaded (worker process).")
@@ -70,13 +75,16 @@ def load_model() -> bool:
                 process.kill()
             return False
         _process, _conn, _info, MODEL_LOADED = process, parent_conn, info, True
+        _worker_stats = (info or {}).get("runtime")
+        _worker_started_at = time.time()
         logger.info(f"TTS model loaded in worker process {process.pid}.")
         return True
 
 
 def _stop_locked() -> None:
-    global _process, _conn, _info, MODEL_LOADED
+    global _process, _conn, _info, MODEL_LOADED, _worker_stats, _worker_started_at
     MODEL_LOADED = False
+    _worker_stats, _worker_started_at = None, None
     if _process is not None:
         try:
             _conn.send(("stop", None))
@@ -104,23 +112,50 @@ def reload_model() -> bool:
 
 
 def synthesize(**kwargs) -> Tuple[Optional[torch.Tensor], Optional[int]]:
+    global _worker_stats, _worker_deaths
     with _lock:
         if not MODEL_LOADED or _conn is None:
             logger.error("TTS model is not loaded. Cannot synthesize audio.")
             return None, None
         try:
             _conn.send(("synthesize", kwargs))
-            wav, sr = _conn.recv()
+            wav, sr, _worker_stats = _conn.recv()
         except (EOFError, BrokenPipeError, OSError):
-            logger.error("The TTS worker process died during synthesis.", exc_info=True)
+            _worker_deaths += 1
+            exitcode = None
+            if _process is not None:
+                _process.join(timeout=5)  # Reap it, so exitcode is set.
+                exitcode = _process.exitcode
+            logger.error(
+                f"The TTS worker process died during synthesis (exit code {exitcode}, "
+                f"deaths since start {_worker_deaths}).",
+                exc_info=True,
+            )
             _stop_locked()
             return None, None
     return (torch.from_numpy(wav) if wav is not None else None), sr
 
 
+def _worker_section() -> dict:
+    import engine
+
+    return {
+        "pid": _process.pid if _process is not None else None,
+        "alive": bool(_process is not None and _process.is_alive()),
+        "uptime_s": round(time.time() - _worker_started_at, 1) if _worker_started_at else None,
+        "deaths": _worker_deaths,
+        "server_rss_bytes": engine._rss_bytes(),
+    }
+
+
 def get_model_info() -> dict:
     if MODEL_LOADED and _info is not None:
-        return _info
-    import engine  # Its own state says "not loaded", in the same shape.
+        info = dict(_info)
+        info["runtime"] = _worker_stats
+    else:
+        import engine  # Its own state says "not loaded", in the same shape.
 
-    return engine.get_model_info()
+        info = engine.get_model_info()
+        info["runtime"] = None  # The server process's numbers would read as the worker's.
+    info["worker"] = _worker_section()
+    return info
