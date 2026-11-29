@@ -7,6 +7,8 @@
 > - **Optional API keys.** With `TTS_API_KEYS_FILE` set (one key per line, `#` comments), every
 >   request but `GET /api/model-info` needs `Authorization: Bearer <key>`, and the web UI can't be
 >   used from a browser.
+> - **The watermarker runs under `torch.inference_mode`,** to stop the process's memory growing
+>   with every synthesis. `TTS_WATERMARK=off` skips the watermark.
 > - **No image workflow.** Upstream's GitHub workflow is removed; the image is built where it runs.
 
 **Self-host Resemble AI's [Chatterbox](https://github.com/resemble-ai/chatterbox) open-source TTS family (Original + Multilingual + Turbo) behind an OpenAI‑compatible API and a modern Web UI. The complete lineup includes the original high-quality model, multilingual support for 23 languages, and Chatterbox‑Turbo—a streamlined 350M-parameter model with dramatically improved throughput and native paralinguistic tags like `[laugh]`, `[cough]`, and `[chuckle]` for more expressive voice agents and narration. Features voice cloning, large text processing via intelligent chunking, audiobook generation, and consistent, reproducible voices using built-in ready-to-use voices and a generation seed feature.**
